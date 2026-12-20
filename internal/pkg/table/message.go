@@ -567,17 +567,26 @@ func CreateUpdateMsgFromPaths(pathList []*Path, options ...*bgp.MarshallingOptio
 func createUpdateMsgFromPaths(pathList []*Path, useRemoteID bool, options ...*bgp.MarshallingOption) []*bgp.BGPMessage {
 	msgs := make([]*bgp.BGPMessage, 0, len(pathList))
 
+	// key is the identity of the path on the wire: the NLRI and the path
+	// identifier the UPDATE carries. Without ADD-PATH send the UPDATE carries
+	// no identifier, so every path of a destination is one route to the
+	// peer, whatever local path ID it has here.
 	key := func(path *Path) PathLocalKey {
 		k := path.GetLocalKey()
 		if useRemoteID {
 			k.Id = path.remoteID
+		} else if !bgp.IsAddPathEnabled(false, path.GetFamily(), options) {
+			k.Id = 0
 		}
 		return k
 	}
 
 	// Since sendMessageloop coalesces outgoing BGP UPDATE messages and
 	// the packers emit withdrawals before announcements, we should keep only the
-	// last action for each NLRI/path-id within one packing pass.
+	// last action for each route on the wire within one packing pass.
+	// Otherwise "announce A, announce B, withdraw B" of one destination,
+	// without ADD-PATH send, would go out as "withdraw, announce A", and the
+	// peer would keep A.
 	last := make(map[PathLocalKey]*Path, len(pathList))
 	for _, path := range pathList {
 		if path == nil || path.IsEOR() {

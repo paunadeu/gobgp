@@ -126,7 +126,18 @@ func newExportGuardServer(t *testing.T, family bgp.Family) (*BgpServer, *peer, *
 // destination stay side by side (no implicit withdrawal), as API paths do.
 func exportTestPath(t *testing.T, family bgp.Family, nexthop string, localPref, community uint32) *table.Path {
 	t.Helper()
-	prefix := netip.MustParsePrefix(exportTestPrefix)
+	return exportTestPathOf(t, family, exportTestPrefix, nexthop, localPref, community)
+}
+
+// exportTestPathFor is a local path of prefix with the defaults of the tests.
+func exportTestPathFor(t *testing.T, family bgp.Family, prefix, nexthop string) *table.Path {
+	t.Helper()
+	return exportTestPathOf(t, family, prefix, nexthop, 100, exportTestCommA)
+}
+
+func exportTestPathOf(t *testing.T, family bgp.Family, p, nexthop string, localPref, community uint32) *table.Path {
+	t.Helper()
+	prefix := netip.MustParsePrefix(p)
 	attrs := []bgp.PathAttributeInterface{
 		bgp.NewPathAttributeOrigin(0),
 		bgp.NewPathAttributeLocalPref(localPref),

@@ -928,9 +928,18 @@ func (s *BgpServer) filterpath(peer *peer, path, old *table.Path) *table.Path {
 	// destination, so the withdrawal removes whatever it was sent for it.
 	// The callers hold the propagation bucket of the destination, as
 	// hasPathAlreadyBeenSent requires.
+	//
+	// A VRF peer is left out: the paths of several route distinguishers
+	// become one destination for it, so its sent state does not say which of
+	// them was sent, and their propagation buckets differ. It keeps
+	// re-evaluating 'old' against the export policy.
 	if path == nil && old != nil {
-		if sent := filteredPathForPeer(peer, old); peer.hasPathAlreadyBeenSent(sent) {
-			path = sent.Clone(true)
+		if peer.fsm.pConf.ReadOnly().Config.Vrf != "" {
+			if o := peer.policy.ApplyPolicy(peer.exportPolicyID, table.POLICY_DIRECTION_EXPORT, old, options); o != nil {
+				path = old.Clone(true)
+			}
+		} else if peer.hasPathAlreadyBeenSent(old) {
+			path = old.Clone(true)
 		}
 	}
 
