@@ -564,35 +564,65 @@ func CreateUpdateMsgFromPaths(pathList []*Path, options ...*bgp.MarshallingOptio
 	return createUpdateMsgFromPaths(pathList, false, options...)
 }
 
+// destKeyIsWireRoute reports whether the destination key of a path in family
+// identifies one route on the wire: two NLRIs with the same key are the same
+// route to the peer. The key is the NLRI's string. It is exact for IP
+// prefixes, and for labeled and VPN prefixes it leaves out only the label,
+// which a withdrawal does not identify a route by (RFC 8277 Section 2.4). It
+// is not exact for every family: FlowSpec and BGP-LS strings leave out fields
+// of the NLRI.
+func destKeyIsWireRoute(family bgp.Family) bool {
+	switch family {
+	case bgp.RF_IPv4_UC, bgp.RF_IPv6_UC, bgp.RF_IPv4_MC, bgp.RF_IPv6_MC,
+		bgp.RF_IPv4_MPLS, bgp.RF_IPv6_MPLS, bgp.RF_IPv4_VPN, bgp.RF_IPv6_VPN:
+		return true
+	}
+	return false
+}
+
 func createUpdateMsgFromPaths(pathList []*Path, useRemoteID bool, options ...*bgp.MarshallingOption) []*bgp.BGPMessage {
 	msgs := make([]*bgp.BGPMessage, 0, len(pathList))
 
-	// key is the identity of the path on the wire: the NLRI and the path
-	// identifier the UPDATE carries. Without ADD-PATH send the UPDATE carries
-	// no identifier, so every path of a destination is one route to the
-	// peer, whatever local path ID it has here.
 	key := func(path *Path) PathLocalKey {
 		k := path.GetLocalKey()
 		if useRemoteID {
 			k.Id = path.remoteID
-		} else if !bgp.IsAddPathEnabled(false, path.GetFamily(), options) {
-			k.Id = 0
 		}
 		return k
 	}
 
 	// Since sendMessageloop coalesces outgoing BGP UPDATE messages and
 	// the packers emit withdrawals before announcements, we should keep only the
-	// last action for each route on the wire within one packing pass.
-	// Otherwise "announce A, announce B, withdraw B" of one destination,
-	// without ADD-PATH send, would go out as "withdraw, announce A", and the
-	// peer would keep A.
+	// last action for each NLRI/path-id within one packing pass.
 	last := make(map[PathLocalKey]*Path, len(pathList))
-	for _, path := range pathList {
+	// Without ADD-PATH send the UPDATE carries no path identifier, so the
+	// paths of one destination are one route on the wire. An announcement
+	// followed in the pass by a withdrawal of another path of its destination
+	// would still go out after that withdrawal ("announce A, announce B,
+	// withdraw B" as "withdraw, announce A"), and the peer would keep A. Such
+	// an announcement is dropped. lastWithdrawal holds the position of the
+	// last such withdrawal per destination, for the families whose
+	// destination key is the route on the wire.
+	var lastWithdrawal map[PathDestLocalKey]int
+	for i, path := range pathList {
 		if path == nil || path.IsEOR() {
 			continue
 		}
 		last[key(path)] = path
+		if path.IsWithdraw && !useRemoteID && destKeyIsWireRoute(path.GetFamily()) &&
+			!bgp.IsAddPathEnabled(false, path.GetFamily(), options) {
+			if lastWithdrawal == nil {
+				lastWithdrawal = make(map[PathDestLocalKey]int)
+			}
+			lastWithdrawal[path.GetDestLocalKey()] = i
+		}
+	}
+	withdrawnLater := func(i int, path *Path) bool {
+		if path.IsWithdraw || lastWithdrawal == nil {
+			return false
+		}
+		j, ok := lastWithdrawal[path.GetDestLocalKey()]
+		return ok && j > i
 	}
 
 	m := make(map[bgp.Family]*packer)
@@ -604,7 +634,7 @@ func createUpdateMsgFromPaths(pathList []*Path, useRemoteID bool, options ...*bg
 		m[f].add(path)
 	}
 
-	for _, path := range pathList {
+	for i, path := range pathList {
 		if path == nil {
 			continue
 		}
@@ -612,7 +642,7 @@ func createUpdateMsgFromPaths(pathList []*Path, useRemoteID bool, options ...*bg
 			add(path)
 			continue
 		}
-		if last[key(path)] != path {
+		if last[key(path)] != path || withdrawnLater(i, path) {
 			continue
 		}
 		add(path)

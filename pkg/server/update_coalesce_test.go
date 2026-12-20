@@ -17,12 +17,14 @@ type wireRoute struct {
 	id     uint32
 }
 
-// receive applies the UPDATEs in order, as the receiver does, and returns the
-// routes it holds afterwards. Without ADD-PATH the identifier is not on the
-// wire, so it is 0.
-func receive(t *testing.T, msgs []*bgp.BGPMessage, addPath bool) map[wireRoute]bool {
+// wireActions are the withdrawals and announcements of a set of UPDATEs, in
+// the order they go out.
+type wireActions struct {
+	withdrawn, announced []wireRoute
+}
+
+func actionsOf(t *testing.T, msgs []*bgp.BGPMessage, addPath bool) []wireActions {
 	t.Helper()
-	held := make(map[wireRoute]bool)
 	route := func(n bgp.PathNLRI) wireRoute {
 		r := wireRoute{prefix: n.NLRI.String()}
 		if addPath {
@@ -30,31 +32,62 @@ func receive(t *testing.T, msgs []*bgp.BGPMessage, addPath bool) map[wireRoute]b
 		}
 		return r
 	}
+	out := make([]wireActions, 0, len(msgs))
 	for _, msg := range msgs {
 		u, ok := msg.Body.(*bgp.BGPUpdate)
 		require.True(t, ok)
+		var a wireActions
 		for _, n := range u.WithdrawnRoutes {
-			delete(held, route(n))
-		}
-		for _, a := range u.PathAttributes {
-			if un, ok := a.(*bgp.PathAttributeMpUnreachNLRI); ok {
-				for _, n := range un.Value {
-					delete(held, route(n))
-				}
-			}
+			a.withdrawn = append(a.withdrawn, route(n))
 		}
 		for _, n := range u.NLRI {
-			held[route(n)] = true
+			a.announced = append(a.announced, route(n))
 		}
-		for _, a := range u.PathAttributes {
-			if re, ok := a.(*bgp.PathAttributeMpReachNLRI); ok {
-				for _, n := range re.Value {
-					held[route(n)] = true
+		for _, attr := range u.PathAttributes {
+			switch v := attr.(type) {
+			case *bgp.PathAttributeMpUnreachNLRI:
+				for _, n := range v.Value {
+					a.withdrawn = append(a.withdrawn, route(n))
+				}
+			case *bgp.PathAttributeMpReachNLRI:
+				for _, n := range v.Value {
+					a.announced = append(a.announced, route(n))
 				}
 			}
 		}
+		out = append(out, a)
 	}
-	return held
+	return out
+}
+
+// receive applies the UPDATEs in order to what the receiver held before, as
+// the receiver does, and returns what it holds afterwards. Without ADD-PATH
+// the identifier is not on the wire, so it is 0.
+func receive(t *testing.T, held map[wireRoute]bool, msgs []*bgp.BGPMessage, addPath bool) map[wireRoute]bool {
+	t.Helper()
+	after := make(map[wireRoute]bool, len(held))
+	for r := range held {
+		after[r] = true
+	}
+	for _, a := range actionsOf(t, msgs, addPath) {
+		for _, r := range a.withdrawn {
+			delete(after, r)
+		}
+		for _, r := range a.announced {
+			after[r] = true
+		}
+	}
+	return after
+}
+
+// count returns the number of withdrawals and announcements in msgs.
+func count(t *testing.T, msgs []*bgp.BGPMessage) (withdrawn, announced int) {
+	t.Helper()
+	for _, a := range actionsOf(t, msgs, false) {
+		withdrawn += len(a.withdrawn)
+		announced += len(a.announced)
+	}
+	return withdrawn, announced
 }
 
 // twoInstalledPaths returns two paths of exportTestPrefix in family, installed
@@ -72,79 +105,70 @@ func twoInstalledPaths(t *testing.T, family bgp.Family) (*table.Path, *table.Pat
 	return a, b
 }
 
+func addPathOption(family bgp.Family, mode bgp.BGPAddPathMode) *bgp.MarshallingOption {
+	return &bgp.MarshallingOption{AddPath: map[bgp.Family]bgp.BGPAddPathMode{family: mode}}
+}
+
 // TestCoalescedUpdatesKeepLastActionPerWireRoute: the send loop packs the
 // queued messages of a peer into one pass, and the packer emits withdrawals
 // before announcements. Without ADD-PATH send the paths of one destination
 // are one route on the wire, so "announce A, announce B, withdraw B" must
-// leave the receiver without the route. With ADD-PATH send A and B are two
-// routes, and A stays.
+// take the route from a receiver that held it. With ADD-PATH send A and B are
+// two routes, and A stays.
 func TestCoalescedUpdatesKeepLastActionPerWireRoute(t *testing.T) {
 	for _, family := range exportTestFamilies {
-		for _, tc := range []struct {
-			name    string
-			mode    bgp.BGPAddPathMode
-			addPath bool
-		}{{"no-add-path", bgp.BGP_ADD_PATH_NONE, false}, {"add-path-send", bgp.BGP_ADD_PATH_SEND, true}} {
-			t.Run(family.String()+"/"+tc.name, func(t *testing.T) {
-				a, b := twoInstalledPaths(t, family)
-				options := &bgp.MarshallingOption{AddPath: map[bgp.Family]bgp.BGPAddPathMode{family: tc.mode}}
-				held := receive(t, table.CreateUpdateMsgFromPaths([]*table.Path{a, b, b.Clone(true)}, options), tc.addPath)
-				if tc.addPath {
-					require.Equal(t, map[wireRoute]bool{{exportTestPrefix, a.LocalID()}: true}, held)
-				} else {
-					require.Empty(t, held, "the withdrawal is the last action for the route")
-				}
-			})
-		}
+		t.Run(family.String()+"/no-add-path", func(t *testing.T) {
+			a, b := twoInstalledPaths(t, family)
+			held := map[wireRoute]bool{{prefix: exportTestPrefix}: true}
+			msgs := table.CreateUpdateMsgFromPaths([]*table.Path{a, b, b.Clone(true)}, addPathOption(family, bgp.BGP_ADD_PATH_NONE))
+			require.Empty(t, receive(t, held, msgs, false), "the withdrawal is the last action for the route")
+			withdrawn, announced := count(t, msgs)
+			require.Equal(t, 1, withdrawn)
+			require.Zero(t, announced)
+		})
+		t.Run(family.String()+"/add-path-send", func(t *testing.T) {
+			a, b := twoInstalledPaths(t, family)
+			held := map[wireRoute]bool{{exportTestPrefix, b.LocalID()}: true}
+			msgs := table.CreateUpdateMsgFromPaths([]*table.Path{a, b, b.Clone(true)}, addPathOption(family, bgp.BGP_ADD_PATH_SEND))
+			require.Equal(t, map[wireRoute]bool{{exportTestPrefix, a.LocalID()}: true}, receive(t, held, msgs, true))
+		})
 	}
 }
 
-// TestUncoalescedUpdatesAreUnchanged: what is not a repeat of one route on
-// the wire goes out as before, one action per path.
+// TestUncoalescedUpdatesAreUnchanged: what is not "an announcement, then a
+// withdrawal of the same route on the wire" goes out as before.
 func TestUncoalescedUpdatesAreUnchanged(t *testing.T) {
 	for _, family := range exportTestFamilies {
 		t.Run(family.String(), func(t *testing.T) {
 			a, b := twoInstalledPaths(t, family)
-			options := &bgp.MarshallingOption{AddPath: map[bgp.Family]bgp.BGPAddPathMode{family: bgp.BGP_ADD_PATH_NONE}}
+			options := addPathOption(family, bgp.BGP_ADD_PATH_NONE)
+			route := wireRoute{prefix: exportTestPrefix}
 
 			// One announcement, then one withdrawal, each in a pass of its own.
-			require.Equal(t, map[wireRoute]bool{{prefix: exportTestPrefix}: true},
-				receive(t, table.CreateUpdateMsgFromPaths([]*table.Path{a}, options), false))
-			msgs := table.CreateUpdateMsgFromPaths([]*table.Path{a.Clone(true)}, options)
-			require.Len(t, msgs, 1)
-			u := msgs[0].Body.(*bgp.BGPUpdate)
-			require.Empty(t, u.NLRI)
-			withdrawn := len(u.WithdrawnRoutes)
-			for _, attr := range u.PathAttributes {
-				if un, ok := attr.(*bgp.PathAttributeMpUnreachNLRI); ok {
-					withdrawn += len(un.Value)
-				}
-			}
-			require.Equal(t, 1, withdrawn)
+			msgs := table.CreateUpdateMsgFromPaths([]*table.Path{a}, options)
+			require.Equal(t, map[wireRoute]bool{route: true}, receive(t, nil, msgs, false))
+			msgs = table.CreateUpdateMsgFromPaths([]*table.Path{a.Clone(true)}, options)
+			withdrawn, announced := count(t, msgs)
+			require.Equal(t, [2]int{1, 0}, [2]int{withdrawn, announced})
 
-			// Two destinations in one pass: both announced.
-			other := exportTestPathFor(t, family, "198.51.100.0/24", "10.0.0.3")
-			require.Equal(t, map[wireRoute]bool{{prefix: exportTestPrefix}: true, {prefix: "198.51.100.0/24"}: true},
-				receive(t, table.CreateUpdateMsgFromPaths([]*table.Path{a, other}, options), false))
+			// A withdrawal, then a replacement: both go out, the withdrawal
+			// first, so the peer loses the old route even when the new one
+			// cannot be sent.
+			msgs = table.CreateUpdateMsgFromPaths([]*table.Path{a.Clone(true), b}, options)
+			withdrawn, announced = count(t, msgs)
+			require.Equal(t, [2]int{1, 1}, [2]int{withdrawn, announced})
+			require.Equal(t, map[wireRoute]bool{route: true}, receive(t, map[wireRoute]bool{route: true}, msgs, false))
 
-			// A replacement in one pass: the receiver holds the newer path.
+			// Two announcements of one destination: both go out.
 			msgs = table.CreateUpdateMsgFromPaths([]*table.Path{a, b}, options)
-			require.Equal(t, map[wireRoute]bool{{prefix: exportTestPrefix}: true}, receive(t, msgs, false))
-			announced := 0
-			for _, m := range msgs {
-				u := m.Body.(*bgp.BGPUpdate)
-				announced += len(u.NLRI)
-				for _, attr := range u.PathAttributes {
-					if re, ok := attr.(*bgp.PathAttributeMpReachNLRI); ok {
-						announced += len(re.Value)
-						require.Equal(t, b.GetNexthop(), re.Nexthop, "the last path is the one sent")
-					}
-					if nh, ok := attr.(*bgp.PathAttributeNextHop); ok {
-						require.Equal(t, b.GetNexthop(), nh.Value, "the last path is the one sent")
-					}
-				}
-			}
-			require.Equal(t, 1, announced, "one announcement for one route on the wire")
+			withdrawn, announced = count(t, msgs)
+			require.Equal(t, [2]int{0, 2}, [2]int{withdrawn, announced})
+
+			// Two destinations, one withdrawn: the other is still announced.
+			other := exportTestPathFor(t, family, "198.51.100.0/24", "10.0.0.3")
+			msgs = table.CreateUpdateMsgFromPaths([]*table.Path{other, a.Clone(true)}, options)
+			require.Equal(t, map[wireRoute]bool{{prefix: "198.51.100.0/24"}: true},
+				receive(t, map[wireRoute]bool{route: true}, msgs, false))
 		})
 	}
 }
