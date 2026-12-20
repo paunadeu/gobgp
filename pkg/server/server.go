@@ -919,12 +919,18 @@ func (s *BgpServer) filterpath(peer *peer, path, old *table.Path) *table.Path {
 	}
 	options.Validate = s.roaTable.Validate
 	path = peer.policy.ApplyPolicy(peer.exportPolicyID, table.POLICY_DIRECTION_EXPORT, path, options)
-	// When 'path' is filtered (path == nil), check 'old' has been sent to this peer.
-	// If it has, send withdrawal to the peer.
+	// When 'path' is filtered (path == nil), withdraw 'old' if it was sent to
+	// this peer. What was sent is in the peer's sent state, not in the export
+	// policy: the policy may have changed since 'old' was advertised, so
+	// evaluating 'old' against it now could keep a route the peer holds (a
+	// policy that rejects it now) or withdraw one it never got (a policy that
+	// accepts it now). Without ADD-PATH send the peer holds one path per
+	// destination, so the withdrawal removes whatever it was sent for it.
+	// The callers hold the propagation bucket of the destination, as
+	// hasPathAlreadyBeenSent requires.
 	if path == nil && old != nil {
-		o := peer.policy.ApplyPolicy(peer.exportPolicyID, table.POLICY_DIRECTION_EXPORT, old, options)
-		if o != nil {
-			path = old.Clone(true)
+		if sent := filteredPathForPeer(peer, old); peer.hasPathAlreadyBeenSent(sent) {
+			path = sent.Clone(true)
 		}
 	}
 

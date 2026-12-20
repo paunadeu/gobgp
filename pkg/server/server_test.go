@@ -2108,6 +2108,9 @@ func TestFilterpathWithRejectPolicy(t *testing.T) {
 		} else {
 			assert.False(t, path2.IsWithdraw)
 		}
+		// Record what is sent, as the callers of filterpath do: a
+		// withdrawal is sent only for a path the peer was sent.
+		p2.updateRoutes(path2)
 	}
 }
 
